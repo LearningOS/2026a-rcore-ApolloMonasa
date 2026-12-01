@@ -1,10 +1,13 @@
 use crate::{
     fs::{open_file, OpenFlags},
-    mm::{translated_ref, translated_refmut, translated_str},
+    mm::{
+        translated_byte_buffer_checked, translated_ref, translated_refmut, translated_str,
+    },
     task::{
         current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
-        suspend_current_and_run_next, SignalFlags,
+        suspend_current_and_run_next, ProcessControlBlock, SignalFlags,
     },
+    timer::get_time_us,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 
@@ -148,15 +151,36 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
 
 /// get_time syscall
 ///
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+/// syscall ID：169。把当前时间（秒 + 微秒）写回用户态的 TimeVal。
+/// 用户指针不能直接解引用：走带映射/权限检查的字节缓冲翻译，
+/// TimeVal 恰好跨页时会被切成两段分别写入；地址非法返回 -1
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_get_time",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    let us = get_time_us();
+    let tv = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let len = core::mem::size_of::<TimeVal>();
+    let buffers = translated_byte_buffer_checked(current_user_token(), ts as *const u8, len, true);
+    if let Some(buffers) = buffers {
+        let src = unsafe {
+            core::slice::from_raw_parts(&tv as *const TimeVal as *const u8, len)
+        };
+        let mut pos = 0;
+        for buffer in buffers {
+            for byte in buffer.iter_mut() {
+                *byte = src[pos];
+                pos += 1;
+            }
+        }
+        0
+    } else {
+        -1
+    }
 }
 
 /// mmap syscall
@@ -191,14 +215,31 @@ pub fn sys_munmap(_start: usize, _len: usize) -> isize {
 // }
 
 /// spawn syscall
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
+///
+/// syscall ID：400。新建一个执行 path 程序的子进程，成功返回其 pid，否则返回 -1。
+/// 与 fork + exec 不同：spawn 不复制父进程的地址空间，
+/// 而是直接从文件系统读出 elf 建立全新的进程（含主线程）
+pub fn sys_spawn(path: *const u8) -> isize {
+    let process = current_process();
+    let path = translated_str(current_user_token(), path);
     trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().process.upgrade().unwrap().getpid()
+        "kernel:pid[{}] sys_spawn {}",
+        process.getpid(),
+        path.as_str()
     );
-    -1
+    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+        let all_data = app_inode.read_all();
+        // ProcessControlBlock::new 会创建主线程、登记 pid 并把主线程加入调度队列
+        let child = ProcessControlBlock::new(all_data.as_slice());
+        child.inner_exclusive_access().parent = Some(Arc::downgrade(&process));
+        process
+            .inner_exclusive_access()
+            .children
+            .push(Arc::clone(&child));
+        child.getpid() as isize
+    } else {
+        -1
+    }
 }
 
 /// set priority syscall
