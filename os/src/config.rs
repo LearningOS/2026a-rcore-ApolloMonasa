@@ -23,3 +23,8 @@ pub const CLOCK_FREQ: usize = 12500000;
 pub const MEMORY_END: usize = 0x88000000;
 /// The base address of control registers in Virtio_Block device
 pub const MMIO: &[(usize, usize)] = &[(0x10001000, 0x1000)];
+
+/// stride 调度的大常数：进程的 pass = BIG_STRIDE / priority
+pub const BIG_STRIDE: usize = 1 << 20;
+/// 进程的默认优先级（要求 >= 2）
+pub const DEFAULT_PRIORITY: isize = 16;

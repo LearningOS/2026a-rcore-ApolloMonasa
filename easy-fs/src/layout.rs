@@ -8,7 +8,7 @@ const EFS_MAGIC: u32 = 0x3b800001;
 /// The max number of direct inodes
 const INODE_DIRECT_COUNT: usize = 28;
 /// The max length of inode name
-const NAME_LENGTH_LIMIT: usize = 27;
+pub const NAME_LENGTH_LIMIT: usize = 27;
 /// The max number of indirect1 inodes
 const INODE_INDIRECT1_COUNT: usize = BLOCK_SZ / 4;
 /// The max number of indirect2 inodes
@@ -86,6 +86,8 @@ pub struct DiskInode {
     pub indirect1: u32,
     pub indirect2: u32,
     type_: DiskInodeType,
+    /// 硬链接数：有多少个目录项指向这个 inode
+    pub nlink: u32,
 }
 
 impl DiskInode {
@@ -97,6 +99,19 @@ impl DiskInode {
         self.indirect1 = 0;
         self.indirect2 = 0;
         self.type_ = type_;
+        // 新建 inode 刚被一个目录项指向
+        self.nlink = 1;
+    }
+    /// 增加硬链接数
+    pub fn increase_nlink(&mut self) -> u32 {
+        self.nlink += 1;
+        self.nlink
+    }
+    /// 减少硬链接数，返回减少后的值
+    pub fn decrease_nlink(&mut self) -> u32 {
+        assert!(self.nlink > 0, "nlink underflow!");
+        self.nlink -= 1;
+        self.nlink
     }
     /// Whether this inode is a directory
     pub fn is_dir(&self) -> bool {
@@ -430,5 +445,9 @@ impl DirEntry {
     /// Get inode number of the entry
     pub fn inode_id(&self) -> u32 {
         self.inode_id
+    }
+    /// 是否为空目录项（被 unlink 清空后留下的墓碑槽位）
+    pub fn is_empty(&self) -> bool {
+        self.name[0] == 0
     }
 }

@@ -1,7 +1,7 @@
 //! Types related to task management & Functions for completely changing TCB
 use super::TaskContext;
 use super::{kstack_alloc, pid_alloc, KernelStack, PidHandle};
-use crate::config::TRAP_CONTEXT_BASE;
+use crate::config::{BIG_STRIDE, DEFAULT_PRIORITY, TRAP_CONTEXT_BASE};
 use crate::fs::{File, Stdin, Stdout};
 use crate::mm::{MemorySet, PhysPageNum, VirtAddr, KERNEL_SPACE};
 use crate::sync::UPSafeCell;
@@ -71,6 +71,13 @@ pub struct TaskControlBlockInner {
 
     /// Program break
     pub program_brk: usize,
+
+    /// stride 调度：当前进程已运行的"长度"，调度时选取 stride 最小的进程
+    pub stride: usize,
+
+    /// stride 调度：每次被调度后 stride 的累加值，等于 BIG_STRIDE / priority，
+    /// 由 sys_set_priority 修改
+    pub pass: usize,
 }
 
 impl TaskControlBlockInner {
@@ -101,6 +108,12 @@ impl TaskControlBlock {
     ///
     /// At present, it is only used for the creation of initproc
     pub fn new(elf_data: &[u8]) -> Self {
+        Self::new_with_parent(elf_data, None)
+    }
+
+    /// 以 elf 为进程映像创建一个全新进程（不复制任何已有地址空间），
+    /// 初始 stride 为 0、优先级为默认值
+    fn new_with_parent(elf_data: &[u8], parent: Option<Weak<TaskControlBlock>>) -> Self {
         // memory_set with elf program headers/trampoline/trap context/user stack
         let (memory_set, user_sp, entry_point) = MemorySet::from_elf(elf_data);
         let trap_cx_ppn = memory_set
@@ -122,7 +135,7 @@ impl TaskControlBlock {
                     task_cx: TaskContext::goto_trap_return(kernel_stack_top),
                     task_status: TaskStatus::Ready,
                     memory_set,
-                    parent: None,
+                    parent,
                     children: Vec::new(),
                     exit_code: 0,
                     fd_table: vec![
@@ -135,6 +148,8 @@ impl TaskControlBlock {
                     ],
                     heap_bottom: user_sp,
                     program_brk: user_sp,
+                    stride: 0,
+                    pass: BIG_STRIDE / DEFAULT_PRIORITY as usize,
                 })
             },
         };
@@ -148,6 +163,16 @@ impl TaskControlBlock {
             trap_handler as usize,
         );
         task_control_block
+    }
+
+    /// spawn：新建一个执行 elf_data 的子进程并挂到自己的子进程列表里。
+    /// 与 fork+exec 不同，这里不复制父进程的地址空间，而是直接从 elf 建立全新地址空间
+    pub fn spawn(self: &Arc<Self>, elf_data: &[u8]) -> Arc<Self> {
+        let child = Arc::new(Self::new_with_parent(elf_data, Some(Arc::downgrade(self))));
+        // ---- access parent PCB exclusively
+        self.inner_exclusive_access().children.push(child.clone());
+        // ---- release parent PCB
+        child
     }
 
     /// Load a new elf to replace the original application address space and start execution
@@ -216,6 +241,9 @@ impl TaskControlBlock {
                     fd_table: new_fd_table,
                     heap_bottom: parent_inner.heap_bottom,
                     program_brk: parent_inner.program_brk,
+                    // 子进程重新开始计步：stride 归零，优先级继承父进程
+                    stride: 0,
+                    pass: parent_inner.pass,
                 })
             },
         });
