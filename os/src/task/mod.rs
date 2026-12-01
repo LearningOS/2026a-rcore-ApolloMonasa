@@ -22,6 +22,7 @@ mod switch;
 mod task;
 
 use crate::loader::get_app_data_by_name;
+use crate::mm::{MapPermission, VirtAddr, VirtPageNum};
 use alloc::sync::Arc;
 use lazy_static::*;
 pub use manager::{fetch_task, TaskManager};
@@ -114,4 +115,42 @@ lazy_static! {
 ///Add init process to the manager
 pub fn add_initproc() {
     add_task(INITPROC.clone());
+}
+
+/// 为当前进程的地址空间惰性登记一段映射区（sys_mmap）
+pub fn mmap_current(start_va: VirtAddr, end_va: VirtAddr, perm: MapPermission) -> isize {
+    if current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .memory_set
+        .insert_framed_area_lazy(start_va, end_va, perm)
+    {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 从当前进程的地址空间里删除一段精确匹配的映射区（sys_munmap）
+pub fn munmap_current(start_vpn: VirtPageNum, end_vpn: VirtPageNum) -> isize {
+    if current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .memory_set
+        .remove_area_with_range(start_vpn, end_vpn)
+    {
+        0
+    } else {
+        -1
+    }
+}
+
+/// 尝试处理当前进程在 va 处的缺页（惰性分配的 mmap 区首次访问）。
+/// 返回 false 表示无法补帧，调用方应终止该进程
+pub fn handle_page_fault_current(va: VirtAddr, need_perm: MapPermission) -> bool {
+    current_task()
+        .unwrap()
+        .inner_exclusive_access()
+        .memory_set
+        .handle_page_fault(va, need_perm)
 }
